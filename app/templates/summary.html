@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>每日订单汇总 · 物化视图刷新</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1f2430; --muted: #6b7280;
+    --line: #e3e6ea; --accent: #2563eb;
+    --ok: #15803d; --ok-bg: #dcfce7;
+    --warn: #b45309; --warn-bg: #fef3c7;
+    --bad: #b91c1c; --bad-bg: #fee2e2;
+    --neutral: #4b5563; --neutral-bg: #e5e7eb;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px 6px; }
+  header h1 { font-size: 20px; margin: 0 0 4px; }
+  header p { margin: 0; color: var(--muted); }
+  main { padding: 12px 24px 40px; max-width: 1180px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+           padding: 14px 16px; margin-bottom: 16px; }
+  .panel h2 { font-size: 16px; margin: 0 0 8px; display: flex; align-items: center; gap: 10px; }
+  .two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+  @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  label.block { display: block; font-weight: 600; margin: 10px 0 4px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 16px; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: wait; }
+  button.secondary { background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+  button.danger { background: #fff; color: var(--bad); border: 1px solid var(--bad);
+                  padding: 2px 10px; font-size: 12px; }
+  select, input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+  input[type=number] { width: 110px; }
+  .hint { color: var(--muted); font-size: 12.5px; }
+  code.inline { background: #eef1f5; border-radius: 4px; padding: 1px 5px;
+                font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left;
+           vertical-align: top; font-size: 12.5px; }
+  th { background: #f1f3f6; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .badge { display: inline-block; border-radius: 999px; padding: 1px 10px; font-size: 12px;
+           font-weight: 600; white-space: nowrap; }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); }
+  .badge.bad { color: var(--bad); background: var(--bad-bg); }
+  .badge.neutral { color: var(--neutral); background: var(--neutral-bg); }
+  .banner { border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; border: 1px solid; }
+  .banner.ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+  .empty { color: var(--muted); padding: 8px 0; }
+  .strike { color: var(--bad); text-decoration: line-through; }
+  .new { color: var(--ok); }
+  .muted { color: var(--muted); }
+  .scroll { max-height: 320px; overflow: auto; }
+  #status { color: var(--muted); font-size: 12.5px; }
+  .counter { font-size: 12.5px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>每日订单汇总 · 物化视图刷新</h1>
+  <p>先预览 <code class="inline">daily_order_summary</code> 这次刷新会新增 / 删除 / 改动哪些营业日，
+     确认后再发布。刷新期间报表仍读上次发布的汇总；差异对不上或刷新失败都保留原结果。
+     另见 <a href="/">隔离级别沙箱</a>。</p>
+</header>
+<main>
+  <div class="two-col">
+    <section class="panel">
+      <h2>报表（已发布的汇总）<span class="badge neutral" id="reportBadge">加载中</span></h2>
+      <div class="hint" id="reportMeta"></div>
+      <div class="scroll" style="margin-top:8px" id="reportBox"></div>
+    </section>
+
+    <section class="panel">
+      <h2>样例订单</h2>
+      <form id="addForm" class="row" style="margin-top:0">
+        <label for="newDate" class="hint">营业日</label>
+        <input id="newDate" type="date" required>
+        <label for="newAmount" class="hint">金额</label>
+        <input id="newAmount" type="number" min="0.01" step="0.01" placeholder="0.00" required>
+        <label for="newNote" class="hint">备注</label>
+        <input id="newNote" type="text" maxlength="200" placeholder="可选" style="flex:1;min-width:90px">
+        <button type="submit" id="addBtn">新增订单</button>
+      </form>
+      <div class="row" style="margin-top:6px">
+        <span class="counter" id="orderCount"></span>
+        <button type="button" class="secondary" id="refreshOrders">刷新列表 / 报表</button>
+      </div>
+      <div class="scroll" style="margin-top:8px" id="orderBox"></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>刷新预览与发布</h2>
+    <div class="row" style="margin-top:0">
+      <button type="button" id="previewBtn">预览差异</button>
+      <button type="button" id="publishBtn" disabled>发布刷新</button>
+      <span id="status"></span>
+    </div>
+    <div class="hint" style="margin-top:6px">
+      发布时会在一个事务里执行 <code class="inline">REFRESH MATERIALIZED VIEW CONCURRENTLY</code>：
+      实际差异与下方预览一致才提交；订单在预览后又有变动、或刷新失败（含等锁超时）都会回滚并提示重新预览。
+    </div>
+    <div id="previewBox" style="margin-top:10px">
+      <div class="empty">还没有预览。先改订单，再点“预览差异”。</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+const KIND = {
+  added: ["新增", "ok"],
+  removed: ["删除", "bad"],
+  changed: ["改动", "warn"],
+};
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function fmtAmount(v) {
+  return v === null || v === undefined ? "—" : v;
+}
+
+function fmtMeta(obj) {
+  const parts = [];
+  if (obj.published_at) parts.push("上次发布：" + obj.published_at);
+  if (obj.duration_ms !== undefined) parts.push("查询耗时 " + obj.duration_ms + " ms");
+  return parts.join(" · ");
+}
+
+function summaryTable(rows) {
+  const table = el("table");
+  const head = el("tr");
+  ["营业日", "订单笔数", "金额"].forEach((t, i) =>
+    head.appendChild(el("th", i ? "num" : null, t)));
+  table.appendChild(head);
+  rows.forEach((r) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, r.business_date));
+    tr.appendChild(el("td", "num", String(r.order_count)));
+    tr.appendChild(el("td", "num", fmtAmount(r.total_amount)));
+    table.appendChild(tr);
+  });
+  return table;
+}
+
+// ---------------------------------------------------------------- 报表
+
+async function loadReport() {
+  const badge = $("reportBadge");
+  try {
+    const resp = await fetch("/api/summary/report");
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    badge.className = "badge ok";
+    badge.textContent = data.rows.length + " 个营业日";
+    $("reportMeta").textContent = fmtMeta(data);
+    const box = $("reportBox");
+    box.textContent = "";
+    if (!data.rows.length) {
+      box.appendChild(el("div", "empty", "尚无已发布的汇总。"));
+    } else {
+      box.appendChild(summaryTable(data.rows));
+    }
+  } catch (e) {
+    badge.className = "badge bad";
+    badge.textContent = "报表加载失败";
+    $("reportMeta").textContent = String(e);
+  }
+}
+
+// ---------------------------------------------------------------- 订单
+
+async function loadOrders() {
+  const box = $("orderBox");
+  try {
+    const resp = await fetch("/api/summary/orders");
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    $("orderCount").textContent = "共 " + data.orders.length + " 笔订单";
+    box.textContent = "";
+    if (!data.orders.length) {
+      box.appendChild(el("div", "empty", "还没有订单，先在上面新增一笔。"));
+      return;
+    }
+    const table = el("table");
+    const head = el("tr");
+    ["营业日", "金额", "备注", ""].forEach((t, i) =>
+      head.appendChild(el("th", i === 1 ? "num" : null, t)));
+    table.appendChild(head);
+    data.orders.forEach((o) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", null, o.business_date));
+      tr.appendChild(el("td", "num", fmtAmount(o.amount)));
+      tr.appendChild(el("td", null, o.note || ""));
+      const td = el("td");
+      const btn = el("button", "danger", "删除");
+      btn.type = "button";
+      btn.addEventListener("click", () => deleteOrder(o.id, btn));
+      td.appendChild(btn);
+      tr.appendChild(td);
+      table.appendChild(tr);
+    });
+    box.appendChild(table);
+  } catch (e) {
+    box.textContent = "";
+    box.appendChild(el("div", "banner bad", String(e)));
+  }
+}
+
+async function deleteOrder(id, btn) {
+  if (!confirm("删除订单 #" + id + "？删除后需重新预览才能发布。")) return;
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/summary/orders/" + id, { method: "DELETE" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    invalidatePreview("订单已变动，请重新预览。");
+    await loadOrders();
+  } catch (e) {
+    alert(String(e));
+    btn.disabled = false;
+  }
+}
+
+$("addForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = $("addBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/summary/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        business_date: $("newDate").value,
+        amount: $("newAmount").value,
+        note: $("newNote").value,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    $("newAmount").value = "";
+    $("newNote").value = "";
+    invalidatePreview("订单已变动，请重新预览。");
+    await loadOrders();
+  } catch (e) {
+    alert(String(e));
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------- 预览 / 发布
+
+let expectedDiff = null;
+
+function invalidatePreview(message) {
+  expectedDiff = null;
+  $("publishBtn").disabled = true;
+  if (message) $("status").textContent = message;
+}
+
+function diffTable(rows) {
+  const table = el("table");
+  const head = el("tr");
+  ["营业日", "变化", "订单笔数（前 → 后）", "金额（前 → 后）"].forEach((t, i) =>
+    head.appendChild(el("th", i >= 2 ? "num" : null, t)));
+  table.appendChild(head);
+  rows.forEach((r) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, r.business_date));
+    const [label, cls] = KIND[r.kind] || [r.kind, "neutral"];
+    const tdKind = el("td");
+    tdKind.appendChild(el("span", "badge " + cls, label));
+    tr.appendChild(tdKind);
+
+    const tdCount = el("td", "num");
+    if (r.before) {
+      tdCount.appendChild(el("span", r.kind === "changed" ? "strike" : null,
+        String(r.before.order_count)));
+      tdCount.appendChild(document.createTextNode(" → "));
+    } else {
+      tdCount.appendChild(document.createTextNode("— → "));
+    }
+    tdCount.appendChild(el("span", "new", String(r.after.order_count)));
+    tr.appendChild(tdCount);
+
+    const tdAmt = el("td", "num");
+    if (r.before) {
+      tdAmt.appendChild(el("span", r.kind === "changed" ? "strike" : null,
+        fmtAmount(r.before.total_amount)));
+      tdAmt.appendChild(document.createTextNode(" → "));
+    } else {
+      tdAmt.appendChild(document.createTextNode("— → "));
+    }
+    tdAmt.appendChild(el("span", "new", fmtAmount(r.after.total_amount)));
+    tr.appendChild(tdAmt);
+
+    table.appendChild(tr);
+  });
+  return table;
+}
+
+function renderPreview(data) {
+  const box = $("previewBox");
+  box.textContent = "";
+  const s = data.summary;
+  const line = el("div", "counter");
+  line.textContent = `相比上次发布：${s.added} 个营业日新增、${s.removed} 个删除、` +
+    `${s.changed} 个改动、${s.unchanged_days} 个不变` +
+    `（已发布 ${data.published_days} 个营业日，当前订单 ${data.order_days} 个营业日）。` +
+    `预览耗时 ${data.duration_ms} ms。`;
+  box.appendChild(line);
+
+  if (data.diff.length) {
+    box.appendChild(diffTable(data.diff));
+    $("publishBtn").disabled = false;
+    $("status").textContent = "预览完成，可以发布。";
+  } else {
+    box.appendChild(el("div", "banner ok",
+      "没有差异：当前订单聚合与已发布的汇总一致，无需刷新。"));
+    $("publishBtn").disabled = true;
+    $("status").textContent = "没有需要发布的差异。";
+  }
+}
+
+function renderPublishResult(result) {
+  const box = $("previewBox");
+  box.textContent = "";
+  if (result.status === "published") {
+    box.appendChild(el("div", "banner ok",
+      `${result.message}（耗时 ${result.duration_ms} ms，实际改动 ${result.actual_summary.changed_rows} 行）`));
+    if (result.actual_diff.length) box.appendChild(diffTable(result.actual_diff));
+    $("publishBtn").disabled = true;
+    expectedDiff = null;
+    $("status").textContent = "已发布，报表已更新。";
+  } else if (result.status === "mismatch") {
+    box.appendChild(el("div", "banner warn", result.message));
+    const s = result.actual_summary;
+    box.appendChild(el("div", "hint",
+      `实际差异：新增 ${s.added}、删除 ${s.removed}、改动 ${s.changed} 行（预览为 ${expectedDiff.length} 行）。`));
+    if (result.actual_diff.length) box.appendChild(diffTable(result.actual_diff));
+    $("publishBtn").disabled = true;
+    expectedDiff = null;
+    $("status").textContent = "已回滚：请重新预览后再发布。";
+  } else {
+    const msg = result.message + (result.pgcode ? `（${result.pgcode}）` : "") +
+      (result.error ? "：" + result.error : "");
+    box.appendChild(el("div", "banner bad", msg));
+    // 失败已回滚，预览差异仍然有效，可以直接重试
+    if (expectedDiff) $("publishBtn").disabled = false;
+    $("status").textContent = "刷新失败，报表仍读上次发布的汇总。";
+  }
+}
+
+async function doPreview() {
+  $("previewBtn").disabled = true;
+  $("publishBtn").disabled = true;
+  expectedDiff = null;
+  $("status").textContent = "预览中……";
+  try {
+    const resp = await fetch("/api/summary/preview", { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+    expectedDiff = data.diff;
+    renderPreview(data);
+  } catch (e) {
+    $("previewBox").textContent = "";
+    $("previewBox").appendChild(el("div", "banner bad", String(e)));
+    $("status").textContent = "";
+  } finally {
+    $("previewBtn").disabled = false;
+  }
+}
+
+async function doPublish() {
+  if (!expectedDiff) return;
+  $("publishBtn").disabled = true;
+  $("previewBtn").disabled = true;
+  $("status").textContent = "刷新中……（报表仍读上次发布的汇总）";
+  try {
+    const resp = await fetch("/api/summary/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_diff: expectedDiff }),
+    });
+    const data = await resp.json();
+    if (!resp.ok && !data.status) throw new Error(data.error || ("HTTP " + resp.status));
+    renderPublishResult(data);
+    await loadReport();
+    await loadOrders();
+  } catch (e) {
+    $("previewBox").textContent = "";
+    $("previewBox").appendChild(el("div", "banner bad", String(e)));
+    $("status").textContent = "";
+  } finally {
+    $("previewBtn").disabled = false;
+  }
+}
+
+$("previewBtn").addEventListener("click", doPreview);
+$("publishBtn").addEventListener("click", doPublish);
+$("refreshOrders").addEventListener("click", () => { loadOrders(); loadReport(); });
+
+// 默认营业日取今天，方便直接新增样例订单
+$("newDate").value = new Date().toISOString().slice(0, 10);
+loadOrders();
+loadReport();
+</script>
+</body>
+</html>

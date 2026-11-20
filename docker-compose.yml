@@ -23,6 +23,8 @@ services:
       PGUSER: postgres
       PGPASSWORD: sandbox
       PORT: "8080"
+      # 发布刷新等锁上限（毫秒）；等不到就回滚，报表保持上次发布的汇总
+      MV_LOCK_TIMEOUT_MS: "5000"
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

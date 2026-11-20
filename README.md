@@ -1,4 +1,12 @@
-# 并发写入观测台（隔离级别沙箱）
+# 并发写入观测台 + 物化视图刷新
+
+给数据库工程师的一个本地工具集，Docker Compose 起两个服务（PostgreSQL 16 + Flask web）：
+
+- **隔离级别沙箱（`/`）**：同一组并发写入在不同隔离级别下会留下什么数据；
+- **每日订单汇总刷新（`/summary`）**：值班 DBA 刷新 PostgreSQL 物化视图前，
+  先预览哪些汇总行会变，确认后再发布。
+
+## 隔离级别沙箱
 
 给数据库工程师的一个小工具：在改隔离级别之前，先看看**同一组并发写入**在不同隔离级别下会留下什么数据。
 
@@ -28,6 +36,9 @@ docker compose up --build
 
 `web` 依赖 `db` 的健康检查，数据库就绪后页面即可用。端口默认 `127.0.0.1:8080`
 （本工具不做任何鉴权，会原样执行你贴的 SQL，请勿暴露到公共网络）。
+
+- 隔离级别沙箱：http://localhost:8080/
+- 每日订单汇总刷新：http://localhost:8080/summary （默认播种 5 笔演示订单）
 
 ## 页面与脚本语法
 
@@ -70,14 +81,59 @@ COMMIT;
    永远轮不到 → 本轮超时，引擎取消卡住的语句并回滚两个事务，余额保持 1000。
    超时后立刻重跑，仍从初始数据开始。
 
+## 每日订单汇总刷新
+
+值班 DBA 的流程：**改订单 → 预览 → 发布 → 报表更新**。
+
+页面 `http://localhost:8080/summary`：
+
+1. **样例订单**：可新增（营业日 / 金额 / 备注）和删除订单，写入 `shop_orders`；
+2. **报表**：只读 `daily_order_summary` 物化视图，展示的是**上次发布**的汇总；
+3. **预览差异**：按营业日列出刷新会带来的新增 / 删除 / 改动行，逐行显示
+   订单笔数与金额的**前值 → 后值**；
+4. **发布刷新**：只有在“实际刷新差异 = 预览差异”时才提交。
+
+数据对象（与隔离级别沙箱的 `accounts` / `shift_duty` 互不相干）：
+
+```sql
+shop_orders(id, business_date, amount, note, created_at)
+daily_order_summary  -- 物化视图：business_date, order_count, total_amount
+                     -- 唯一索引 (business_date)，供 CONCURRENTLY 刷新使用
+mv_lab_meta          -- demo_seeded / last_published_at
+```
+
+刷新语义：
+
+- 预览在 `REPEATABLE READ READ ONLY` 快照里进行：同一时刻比较“已发布视图”
+  与“当前订单聚合”，得到一致的前后值（只读事务，不影响别人）；
+- 发布在**一个事务**里：读旧视图 → `REFRESH MATERIALIZED VIEW CONCURRENTLY`
+  → 读新视图 → 计算实际差异。一致才 `COMMIT`；
+- **订单在预览后又变动**：实际差异与预览对不上 → `ROLLBACK`，页面提示重新预览，
+  报表保持旧值；
+- **刷新失败**（锁超时、语句超时、任何数据库错误）→ `ROLLBACK`，物化视图保持
+  上次发布的内容；
+- 并发刷新只持有 `ExclusiveLock`，与报表的 `AccessShareLock` 不冲突，
+  **预览和刷新期间报表查询无需等待，仍读上次发布的汇总**；
+- 两个发布者并发时串行化在事务级 advisory lock 上；后到者基于最新视图重新核对，
+  不会把同一份差异应用两次。
+
+相关环境变量：`MV_LOCK_TIMEOUT_MS`（发布等锁上限，默认 5000ms；也可在请求里传
+`lock_timeout_ms`），语句超时默认 30 秒。
+
 ## 自测
 
-栈起来之后，在容器里跑端到端自测（覆盖：写偏斜两种结局、锁等待的阻塞确认与解除、
-超时回滚、超时后重跑、blocked 模式未阻塞分支、脚本解析器）：
+栈起来之后，在容器里跑两套端到端自测：
 
 ```bash
 docker compose up -d --build
+
+# 隔离级别沙箱：写偏斜两种结局、锁等待的阻塞确认与解除、超时回滚、超时后重跑、
+# blocked 模式未阻塞分支、脚本解析器
 docker compose exec web python tests/selftest.py
+
+# 订单汇总刷新：预览差异、发布一致/不一致、失败回滚、刷新期间报表不阻塞、
+# 并发发布、差异校验（会重建独立的 mvdemo_selftest 库）
+docker compose exec web python tests/summary_selftest.py
 ```
 
 也可以对着任意可达的 PostgreSQL 跑：
@@ -85,6 +141,7 @@ docker compose exec web python tests/selftest.py
 ```bash
 pip install -r app/requirements.txt
 PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
+PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/summary_selftest.py
 ```
 
 ## 实现要点
@@ -96,9 +153,11 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 事务结局以服务器命令标签为准：`COMMIT` 一个已失败的事务时 PostgreSQL 实际返回
   `ROLLBACK`，页面会如实显示为回滚；`40001` / `40P01` 记为“已中止”。
 - `app/script_parser.py`：`@A complete` / `@B blocked` 头部解析，带行号报错。
-- `app/main.py`：Flask 页面与 `/api/run`。所有请求共用一个沙箱库，同一时刻只允许
-  一轮实验在跑（其余请求收到 409）。
-- `tests/selftest.py`：上面的端到端自测。
+- `app/mv_refresh.py`：订单汇总的建表 / 播种、订单增删、报表查询、预览（RR 只读快照）、
+  发布（事务内并发刷新 + 差异核对 + 回滚）。
+- `app/main.py`：Flask 入口。沙箱的 `/api/run` 用进程内锁保证同一时刻只跑一轮；
+  汇总结算接口在 `/api/summary/*`。
+- `tests/selftest.py`、`tests/summary_selftest.py`：上面的两套端到端自测。
 
 ## 限制与说明
 
@@ -106,4 +165,8 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 引擎**不会**自动重试 40001（重试策略属于应用层，可在脚本里自行表达）；
 - 单步可含多条语句，但只展示最后一条的结果；
 - 初始数据 SQL 在 `postgres` 超级用户下执行，能力不设限——这是本地沙箱，不是多租户服务；
-- 数据不持久化：每轮重置，容器删除即清空。
+- 物化视图刷新页是单实例演示：发布串行化用事务级 advisory lock（在数据库里，
+  多个 web 副本也生效，但本 compose 只起一个 web），不适合高并发生产刷新；
+- 预览与发布之间没有强制顺序校验，靠“实际差异 = 预览差异”兜底：不一致就回滚；
+- 报表页没有分页，订单与汇总都假定是演示规模；
+- 数据不持久化：容器删除即清空（沙箱每轮重置；汇总页的订单也随容器消失）。
